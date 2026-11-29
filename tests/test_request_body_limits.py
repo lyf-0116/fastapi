@@ -4,11 +4,14 @@ from typing import Annotated
 import anyio
 import httpx
 import pytest
-from fastapi import APIRouter, Body, FastAPI, File, Request, UploadFile, WebSocket
+from fastapi import APIRouter, Body, FastAPI, File, Form, Request, UploadFile, WebSocket
 from fastapi._form_limits import _FormLimits
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.exceptions import HTTPException
+from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp
 
@@ -50,10 +53,13 @@ async def request(
     method: str = "POST",
     content_length: str | None = None,
     content_type: str = "application/octet-stream",
+    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
-    headers = {"content-type": content_type}
+    request_headers = {"content-type": content_type}
     if content_length is not None:
-        headers["content-length"] = content_length
+        request_headers["content-length"] = content_length
+    if headers is not None:
+        request_headers.update(headers)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
@@ -65,7 +71,7 @@ async def request(
                     stream=chunks
                     if isinstance(chunks, BodyStream)
                     else BodyStream(chunks),
-                    headers=headers,
+                    headers=request_headers,
                 )
             )
 
@@ -98,6 +104,97 @@ async def test_boundary_sizes(limit, size, expected):
     assert response.status_code == expected
     if expected == 200:
         assert response.content == b"x" * size
+
+
+LIMIT = 1024 * 1024
+ORIGIN = "https://example.com"
+LARGE_BODY = b"x" * (2 * LIMIT)
+
+
+@pytest.mark.parametrize(
+    "app_limit,route_limit",
+    [(LIMIT, None), (None, LIMIT), (LIMIT, LIMIT)],
+    ids=["app", "route", "both"],
+)
+async def test_body_limit_uses_handler_and_cors_middleware(app_limit, route_limit):
+    app = FastAPI(max_body_size=app_limit)
+    app.post("/", max_body_size=route_limit)(parse_body)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[ORIGIN],
+        allow_methods=["POST"],
+    )
+
+    @app.exception_handler(413)
+    async def too_large(request: Request, exc: HTTPException):
+        return JSONResponse({"detail": "too large"}, status_code=413)
+
+    response = await request(
+        app,
+        [LARGE_BODY],
+        content_length=str(len(LARGE_BODY)),
+        headers={"origin": ORIGIN},
+    )
+    assert response.status_code == 413
+    assert response.json() == {"detail": "too large"}
+    assert response.headers["access-control-allow-origin"] == ORIGIN
+
+
+@pytest.mark.parametrize(
+    "content_type,endpoint,body",
+    [
+        (
+            "application/json",
+            lambda: parse_json,
+            b'{"value": "' + b"x" * 100 + b'"}',
+        ),
+        (
+            "multipart/form-data; boundary=boundary",
+            lambda: parse_form,
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="value"\r\n\r\n'
+            + b"x" * 100
+            + b"\r\n--boundary--\r\n",
+        ),
+    ],
+    ids=["json", "form"],
+)
+async def test_body_limit_413_for_json_and_form(content_type, endpoint, body):
+    app = FastAPI(max_body_size=50)
+    app.post("/")(endpoint())
+
+    @app.exception_handler(413)
+    async def too_large(request: Request, exc: HTTPException):
+        return JSONResponse({"detail": "too large"}, status_code=413)
+
+    response = await request(app, [body], content_type=content_type)
+    assert response.status_code == 413
+    assert response.json() == {"detail": "too large"}
+
+
+async def parse_json(value: Annotated[dict, Body()]):
+    return value
+
+
+async def parse_form(value: Annotated[str, Form()]):
+    return value
+
+
+async def test_mounted_app_puts_its_body_limit_in_scope():
+    parent = FastAPI(max_body_size=2 * LIMIT)
+    child = FastAPI(max_body_size=LIMIT)
+    child.post("/")(parse_body)
+    seen_limits = []
+
+    @child.middleware("http")
+    async def record_limit(request, call_next):
+        seen_limits.append(request.scope[MAX_BODY_SIZE_SCOPE_KEY])
+        return await call_next(request)
+
+    parent.mount("/child", child)
+    response = await request(parent, [LARGE_BODY], path="/child/")
+    assert response.status_code == 413
+    assert seen_limits == [LIMIT]
 
 
 @pytest.mark.parametrize("owner", ["app", "router"])

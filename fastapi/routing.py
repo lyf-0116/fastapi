@@ -109,7 +109,6 @@ from starlette._utils import get_route_path, is_async_callable
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 from starlette.datastructures import URL, URLPath
 from starlette.exceptions import HTTPException
-from starlette.middleware import Middleware
 from starlette.middleware.body_limit import MAX_BODY_SIZE_SCOPE_KEY
 from starlette.requests import Request
 from starlette.responses import (
@@ -2716,11 +2715,7 @@ class APIRouter(routing.Router):
             redirect_slashes=redirect_slashes,
             default=default,
             lifespan=lifespan_context,
-            middleware=(
-                [Middleware(wrap_app_with_body_limit, max_body_size=max_body_size)]
-                if max_body_size is not None
-                else None
-            ),
+            middleware=None,
         )
         if prefix:
             assert prefix.startswith("/"), "A path prefix must start with '/'"

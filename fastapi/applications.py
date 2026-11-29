@@ -6,7 +6,10 @@ from typing import Annotated, Any, Literal, TypeVar
 
 from annotated_doc import Doc
 from fastapi import routing
-from fastapi._body_limit import AppBodyLimitMiddleware
+from fastapi._body_limit import (
+    AppBodyLimitMiddleware,
+    _BodyLimitCounterMiddleware,
+)
 from fastapi._form_limits import _FormLimits
 from fastapi.datastructures import Default, DefaultPlaceholder
 from fastapi.exception_handlers import (
@@ -1075,7 +1078,9 @@ class FastAPI(Starlette):
             [
                 Middleware(ServerErrorMiddleware, handler=error_handler, debug=debug),
                 Middleware(ExceptionTelemetryMiddleware),
-                Middleware(AppBodyLimitMiddleware, max_body_size=self.max_body_size),
+                Middleware(
+                    _BodyLimitCounterMiddleware, max_body_size=self.max_body_size
+                ),
             ]
             + self.user_middleware
             + [
@@ -1084,6 +1089,7 @@ class FastAPI(Starlette):
                     handlers=exception_handlers,
                     debug=debug,
                 ),
+                Middleware(AppBodyLimitMiddleware, max_body_size=self.max_body_size),
                 # Add FastAPI-specific AsyncExitStackMiddleware for closing files.
                 # Before this was also used for closing dependencies with yield but
                 # those now have their own AsyncExitStack, to properly support
