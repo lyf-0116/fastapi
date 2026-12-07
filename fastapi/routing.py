@@ -280,7 +280,17 @@ class _DefaultLifespan:
         self._router = router
 
     async def __aenter__(self) -> None:
-        await self._router._startup()
+        try:
+            await self._router._startup()
+        except BaseException as startup_exc:
+            try:
+                await self._router._shutdown()
+            except BaseException as shutdown_exc:
+                startup_exc.add_note(
+                    "Shutdown handlers raised while cleaning up a failed startup: "
+                    f"{shutdown_exc!r}"
+                )
+            raise
 
     async def __aexit__(self, *exc_info: object) -> None:
         await self._router._shutdown()
@@ -3619,10 +3629,6 @@ class APIRouter(routing.Router):
             _IncludedRouter(original_router=router, include_context=include_context)
         )
         self._mark_routes_changed()
-        for handler in router.on_startup:
-            self.add_event_handler("startup", handler)
-        for handler in router.on_shutdown:
-            self.add_event_handler("shutdown", handler)
         self.lifespan_context = _merge_lifespan_context(
             self.lifespan_context,
             router.lifespan_context,

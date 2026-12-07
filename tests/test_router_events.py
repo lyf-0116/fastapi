@@ -376,3 +376,121 @@ def test_startup_shutdown_handlers_as_parameters(state: State) -> None:
     assert state.app_shutdown is True
     assert state.router_shutdown is True
     assert state.sub_router_shutdown is True
+
+
+@pytest.mark.filterwarnings(
+    r"ignore:\s*on_event is deprecated, use lifespan event handlers instead.*:DeprecationWarning"
+)
+def test_nested_router_events_run_once() -> None:
+    events: list[str] = []
+
+    def make_router(level: int) -> APIRouter:
+        router = APIRouter(prefix=f"/level{level}")
+
+        @router.on_event("startup")  # ty: ignore[deprecated]
+        def startup() -> None:
+            events.append(f"startup-{level}")
+
+        @router.on_event("shutdown")  # ty: ignore[deprecated]
+        def shutdown() -> None:
+            events.append(f"shutdown-{level}")
+
+        @router.get("/items")
+        def read_items() -> dict[str, int]:
+            return {"level": level}
+
+        return router
+
+    leaf = make_router(4)
+    level_3 = make_router(3)
+    level_3.include_router(leaf)
+    level_2 = make_router(2)
+    level_2.include_router(level_3)
+    level_1 = make_router(1)
+    level_1.include_router(level_2)
+
+    app = FastAPI()
+    app.include_router(level_1)
+
+    with TestClient(app) as client:
+        assert events == [
+            "startup-1",
+            "startup-2",
+            "startup-3",
+            "startup-4",
+        ]
+        for level in range(1, 5):
+            path = "".join(f"/level{current}" for current in range(1, level + 1))
+            response = client.get(f"{path}/items")
+            assert response.status_code == 200
+            assert response.json() == {"level": level}
+
+    assert events == [
+        "startup-1",
+        "startup-2",
+        "startup-3",
+        "startup-4",
+        "shutdown-4",
+        "shutdown-3",
+        "shutdown-2",
+        "shutdown-1",
+    ]
+
+
+def test_startup_failure_runs_shutdown_handlers() -> None:
+    events: list[str] = []
+
+    def first_startup() -> None:
+        events.append("first-startup")
+
+    def second_startup() -> None:
+        events.append("second-startup")
+        raise RuntimeError("startup failed")
+
+    def shutdown() -> None:
+        events.append("shutdown")
+
+    app = FastAPI(on_startup=[first_startup, second_startup], on_shutdown=[shutdown])
+
+    with pytest.raises(RuntimeError, match="startup failed"):
+        with TestClient(app):
+            pass
+
+    assert events == ["first-startup", "second-startup", "shutdown"]
+
+
+def test_nested_startup_failure_cleans_up_earlier_routers() -> None:
+    events: list[str] = []
+
+    def first_startup() -> None:
+        events.append("first-startup")
+
+    def first_shutdown() -> None:
+        events.append("first-shutdown")
+
+    def failing_startup() -> None:
+        events.append("failing-startup")
+        raise RuntimeError("startup failed")
+
+    def failing_shutdown() -> None:
+        events.append("failing-shutdown")
+
+    first_router = APIRouter(on_startup=[first_startup], on_shutdown=[first_shutdown])
+    failing_router = APIRouter(
+        on_startup=[failing_startup], on_shutdown=[failing_shutdown]
+    )
+
+    app = FastAPI()
+    app.include_router(first_router, prefix="/first")
+    app.include_router(failing_router, prefix="/failing")
+
+    with pytest.raises(RuntimeError, match="startup failed"):
+        with TestClient(app):
+            pass
+
+    assert events == [
+        "first-startup",
+        "failing-startup",
+        "failing-shutdown",
+        "first-shutdown",
+    ]
